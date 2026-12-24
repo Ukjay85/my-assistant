@@ -1,0 +1,8 @@
+# Personal: saved tasks, searches and keys
+assistant_data.json*
+*.keystore
+# Made by the computer
+__pycache__/
+phone/build/
+*.apk
+*.idsig
