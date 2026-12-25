@@ -2,6 +2,7 @@
 import gc
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -11,23 +12,30 @@ import tkinter as tk
 import urllib.parse
 import webbrowser
 import winsound
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from tkinter import messagebox, ttk
 
 import cheapest
 import core
+import mail
 import messages
 import sites
 import tray
 import watch
+import writer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.environ.get("ASSISTANT_DATA", os.path.join(HERE, "assistant_data.json"))
+# A copy put in by the installer keeps its saved file outside the program folder, so an update never touches it.
+INSTALLED = os.path.exists(os.path.join(HERE, "installed.txt"))
+HOME = os.path.join(os.environ.get("APPDATA") or HERE, "My Assistant") if INSTALLED else HERE
+DATA = os.environ.get("ASSISTANT_DATA", os.path.join(HOME, "assistant_data.json"))
 PORT = int(os.environ.get("ASSISTANT_PORT", "47615"))
 HELLO = b"my-assistant"
 # Changes whenever the app's files do, so a newer copy can tell it should take over.
 VERSION = os.environ.get("ASSISTANT_VERSION") or str(max(
-    os.stat(os.path.join(HERE, f)).st_mtime_ns for f in ("assistant.pyw", "core.py", "cheapest.py", "messages.py", "sites.py", "tray.py", "watch.py")))
+    os.stat(os.path.join(HERE, f)).st_mtime_ns for f in ("assistant.pyw", "core.py", "cheapest.py", "mail.py", "messages.py",
+                                         "sites.py", "tray.py", "watch.py", "writer.py")))
 ICON = os.path.join(HERE, "assets", "logo.ico")
 CHIME = os.path.join(HERE, "assets", "chime.wav")
 CHIME_NAME = "Bell chime"
@@ -374,6 +382,116 @@ class MessageDialog(Dialog):
         self.app.pick_message(self.message, ask=False)
 
 
+class AccountsDialog(Dialog):
+    """Email accounts to read. Changes are kept at once."""
+
+    def __init__(self, app):
+        super().__init__(app, "Email accounts")
+        self.cancel_button.pack_forget()
+        self.save_button.configure(text="Done")
+
+    def build(self):
+        wide = int(470 * self.app.scale)
+        ttk.Label(self.form, wraplength=wide, justify="left", text="Each Gmail account needs an app password: a separate "
+                  "16-letter password you make in your Google account. It is not your normal password.").pack(anchor="w")
+        ttk.Button(self.form, text="Make an app password", command=lambda: webbrowser.open(
+            "https://myaccount.google.com/apppasswords")).pack(anchor="w", pady=(8, 10))
+        self.boxes = []
+        for label, hidden in (("Gmail address", ""), ("App password", "\u2022"), ("Only show this Gmail label (optional)", "")):
+            ttk.Label(self.form, text=label).pack(anchor="w")
+            box = ttk.Entry(self.form, font=("Segoe UI", 12), show=hidden)
+            box.pack(fill="x", ipady=3, pady=(2, 8))
+            box.bind("<Return>", lambda e: (self.add_account(), "break")[1])
+            self.boxes.append(box)
+        self.add_button = ttk.Button(self.form, text="Add account", style="Main.TButton", command=self.add_account)
+        self.add_button.pack(anchor="w")
+        self.note = ttk.Label(self.form, style="Soft.TLabel", wraplength=wide, justify="left",
+                              text="The app password is kept locked on this computer. The app can read email and save drafts. "
+                                   "It never sends, deletes or marks anything.")
+        self.note.pack(anchor="w", pady=(8, 10))
+        self.list = ttk.Frame(self.form)
+        self.list.pack(fill="x")
+        self.show_accounts()
+
+    def show_accounts(self):
+        for old in self.list.winfo_children():
+            old.destroy()
+        for account in self.app.data["mail_accounts"]:
+            row = tk.Frame(self.list, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+            row.pack(fill="x", pady=(0, 6))
+            text = account["address"] + (f'  \u00b7  label {account["label"]}' if account["label"] else "")
+            tk.Label(row, text=text, bg=CARD, fg=INK, font=("Segoe UI", 11)).pack(side="left", padx=12, pady=8)
+            ttk.Button(row, text="Remove", command=lambda a=account: self.remove(a)).pack(side="right", padx=6, pady=4)
+
+    def add_account(self):
+        address, secret, label = (b.get().strip() for b in self.boxes)
+        secret = "".join(secret.split())
+        if str(self.add_button["state"]) == "disabled":
+            return
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", address):
+            self.note["text"] = "Type the full Gmail address."
+        elif any(a["address"].lower() == address.lower() for a in self.app.data["mail_accounts"]):
+            self.note["text"] = "That account is already added."
+        elif not re.fullmatch(r"[A-Za-z]{16}", secret):
+            self.note["text"] = "An app password is 16 letters. Your normal Gmail password will not work here."
+        else:
+            self.add_button["state"] = "disabled"
+            self.note["text"] = "Connecting to Gmail..."
+
+            def run():
+                try:
+                    account = {"address": address, "secret": mail.lock(secret), "label": label, "box": "", "newest": 0}
+                    answer = account, mail.load(account)
+                except mail.Problem as e:
+                    answer = None, str(e)
+                except Exception as e:  # a strange answer must not leave the button stuck
+                    answer = None, f"That did not work ({type(e).__name__})."
+                self.app.inbox.put(("account", (self, *answer)))
+            threading.Thread(target=run, daemon=True).start()
+
+    def checked(self, account, answer):
+        if account:
+            found, account["box"], account["newest"] = answer
+            self.app.data["mail_accounts"].append(account)
+            self.app.mails.update({m["key"]: m for m in found})
+            self.app.store()
+            self.app.refresh_inbox()
+        if self.winfo_exists():
+            self.add_button["state"] = "normal"
+            self.note["text"] = f"{account['address']} is connected." if account else answer
+            if account:
+                for box in self.boxes:
+                    box.delete(0, "end")
+            self.show_accounts()
+
+    def remove(self, account):
+        self.app.data["mail_accounts"].remove(account)
+        self.app.mails = {k: m for k, m in self.app.mails.items() if m["account"] != account["address"]}
+        self.app.store()
+        self.app.close_mail()
+        self.show_accounts()
+
+    def read(self):
+        pass
+
+
+class FactsDialog(Dialog):
+    def __init__(self, app):
+        super().__init__(app, "My business facts")
+
+    def build(self):
+        ttk.Label(self.form, wraplength=int(470 * self.app.scale), justify="left",
+                  text="Claude uses these when it writes a reply: your name, prices, shipping times, return policy. "
+                       "Leave out anything a customer should not hear.").pack(anchor="w", pady=(0, 8))
+        self.words = tk.Text(self.form, width=58, height=14, font=("Segoe UI", 10), relief="solid", bd=1, wrap="word", undo=True)
+        self.words.insert("1.0", self.app.data["business_facts"])
+        self.words.pack()
+        self.words.focus_set()
+
+    def read(self):
+        self.app.data["business_facts"] = self.words.get("1.0", "end").strip()
+
+
 class TargetDialog(Dialog):
     def __init__(self, app, w):
         self.w = w
@@ -600,7 +718,7 @@ class Chips(tk.Frame):
 
 
 class App(tk.Tk):
-    PAGES = [("tasks", "Tasks", "\uE73A"), ("search", "Search", "\uE721"), ("messages", "Messages", "\uE8BD"),
+    PAGES = [("tasks", "Tasks", "\uE73A"), ("search", "Search", "\uE721"), ("messages", "Messages", "\uE8BD"), ("inbox", "Inbox", "\uE715"),
              ("watch", "Watch a product", "\uE7B3"),
              ("settings", "Settings", "\uE713")]
 
@@ -631,6 +749,7 @@ class App(tk.Tk):
         self.build_tasks()
         self.build_search()
         self.build_messages()
+        self.build_inbox()
         self.build_watch()
         self.build_settings()
         self.go("tasks")
@@ -824,6 +943,65 @@ class App(tk.Tk):
         bar.configure(command=self.message.yview)
         self.message.pack(side="left", fill="both", expand=True)
 
+    def build_inbox(self):
+        f, head = self.new_page("inbox", "Inbox", "Customer emails from your accounts. Replies are saved as drafts for you to send.")
+        self.mails, self.reading, self.replies = {}, None, {}
+        self.mail_busy, self.mail_next, self.mail_text, self.writing = False, None, "", set()
+        ttk.Button(head, text="Accounts", command=lambda: AccountsDialog(self)).pack(side="right")
+        ttk.Button(head, text="My business facts", command=lambda: FactsDialog(self)).pack(side="right", padx=8)
+        # The list of emails
+        self.mail_list = tk.Frame(f, bg=BG)
+        bar = tk.Frame(self.mail_list, bg=BG)
+        bar.pack(fill="x", pady=(0, 8))
+        self.mail_button = ttk.Button(bar, text="Check now", command=self.check_mail)
+        self.mail_button.pack(side="right")
+        self.mail_status = ttk.Label(bar, style="Soft.TLabel", wraplength=int(580 * self.scale), justify="left")
+        self.mail_status.pack(side="left")
+        self.mail_table = self.table(self.mail_list, [("From", 170, False), ("Subject", 260, True), ("Sent to", 190, False),
+                                                      ("When", 110, False)], self.open_mail)
+        self.mail_table.tag_configure("new", font=("Segoe UI Semibold", 10))
+        self.mail_table.bind("<ButtonRelease-1>", lambda e: self.mail_table.identify_row(e.y) and self.open_mail())
+        # One email and its reply
+        self.mail_view = tk.Frame(f, bg=BG)
+        top = tk.Frame(self.mail_view, bg=BG)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Button(top, text="\u2190  Back", command=self.close_mail).pack(side="left", padx=(0, 12))
+        self.mail_title = tk.Label(top, bg=BG, fg=INK, font=("Segoe UI Semibold", 12), justify="left", anchor="w",
+                                   wraplength=int(600 * self.scale))
+        self.mail_title.pack(side="left", fill="x", expand=True)
+        self.mail_from = ttk.Label(self.mail_view, style="Soft.TLabel", wraplength=int(720 * self.scale), justify="left")
+        self.mail_from.pack(fill="x", pady=(0, 6))
+        low = tk.Frame(self.mail_view, bg=BG)
+        low.pack(side="bottom", fill="x", pady=(8, 0))
+        self.save_reply_button = ttk.Button(low, text="Save to Drafts", style="Main.TButton", command=self.save_reply)
+        self.save_reply_button.pack(side="left")
+        ttk.Button(low, text="Copy", command=self.copy_reply).pack(side="left", padx=8)
+        self.sign_in_button = ttk.Button(low, text="Sign in to Claude", command=self.sign_in)
+        self.reply_status = ttk.Label(low, style="Soft.TLabel", wraplength=int(400 * self.scale), justify="left")
+        self.reply_status.pack(side="left", padx=4)
+
+        def box(height, grow, colour):
+            outer = tk.Frame(self.mail_view, bg=CARD, highlightthickness=1, highlightbackground="#c3cec9", highlightcolor=ACCENT)
+            outer.pack(fill="both", expand=grow)
+            side = ttk.Scrollbar(outer)
+            side.pack(side="right", fill="y")
+            text = tk.Text(outer, font=("Segoe UI", 11), wrap="word", relief="flat", bd=0, padx=12, pady=8, height=height, bg=colour,
+                           fg=INK, undo=True, yscrollcommand=side.set)
+            side.configure(command=text.yview)
+            text.pack(side="left", fill="both", expand=True)
+            return text
+        self.mail_words = box(7, True, "#fafcfb")
+        ask = tk.Frame(self.mail_view, bg=BG)
+        ask.pack(fill="x", pady=8)
+        ttk.Label(ask, text="Your note").pack(side="left", padx=(0, 8))
+        self.reply_note = ttk.Entry(ask, font=("Segoe UI", 11))
+        self.reply_note.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 8))
+        self.reply_note.bind("<Return>", lambda e: self.draft_reply())
+        self.reply_button = ttk.Button(ask, text="Draft reply", style="Main.TButton", command=self.draft_reply)
+        self.reply_button.pack(side="left")
+        self.reply = box(7, True, CARD)
+        self.mail_list.pack(fill="both", expand=True)
+
     def build_watch(self):
         f, head = self.new_page("watch", "Watch a product", "Get a popup when its price drops. Checked once a day.")
         self.check_button = ttk.Button(head, text="Check all now", command=lambda: self.check_watches(self.data["watches"]))
@@ -907,6 +1085,7 @@ class App(tk.Tk):
         self.refresh_watches()
         self.refresh_searches()
         self.refresh_messages()
+        self.refresh_inbox()
         if self.current is None:
             self.open_today()
 
@@ -1003,6 +1182,18 @@ class App(tk.Tk):
         else:
             self.about_label["text"] = "To fill in a product's details, choose it on the Search page and click Message shop."
             self.about_clear.pack_forget()
+
+    def refresh_inbox(self):
+        today, rows = date.today(), sorted(self.mails.values(), key=lambda m: m["when"], reverse=True)
+        self.fill(self.mail_table, [(m["key"], (m["name"], m["subject"], m["account"], core.show_time(m["when"].strftime("%H:%M"))
+                                                if m["when"].date() == today else m["when"].strftime("%b %d"))) for m in rows])
+        for m in rows:
+            if not m["seen"]:
+                self.mail_table.item(m["key"], tags=("new",))
+        self.mail_status["text"] = self.mail_text or (
+            "Click an email to read it and draft a reply." if rows else "No recent emails." if self.data["mail_accounts"]
+            else "Click Accounts to connect your Gmail accounts.")
+        self.mail_button["state"] = "disabled" if self.mail_busy or not self.data["mail_accounts"] else "normal"
 
     def refresh_watches(self):
         cards = []
@@ -1445,6 +1636,12 @@ class App(tk.Tk):
                 self.watch_added(*value)
             elif kind == "site":
                 value[0].checked(*value[1:])
+            elif kind == "account":
+                value[0].checked(*value[1:])
+            elif kind == "mail":
+                self.mail_checked(value, now)
+            elif kind == "reply":
+                self.reply_ready(*value)
             elif kind == "watched":
                 self.watches_checked(value, now)
             elif kind in ("key", "cheap"):
@@ -1464,6 +1661,8 @@ class App(tk.Tk):
             self.minute = now.minute
             self.refresh_tasks()
             gc.collect()
+        if self.data["mail_accounts"] and not self.mail_busy and (not self.mail_next or now >= self.mail_next):
+            self.check_mail()
         if core.search_due(self.data, now) and not self.searching and (not self.retry_at or now >= self.retry_at):
             self.search()
 
@@ -1516,6 +1715,182 @@ class App(tk.Tk):
         self.lift()
         if page:
             self.go(page)
+
+    # ----- customer email -----
+
+    def check_mail(self):
+        if self.mail_busy or not self.data["mail_accounts"]:
+            return
+        self.mail_busy, self.mail_text = True, "Checking for email..."
+        self.refresh_inbox()
+        accounts = [dict(a) for a in self.data["mail_accounts"]]
+
+        def one(account):
+            try:
+                return account["address"], mail.load(account)
+            except mail.Problem as e:
+                return account["address"], str(e)
+            except Exception as e:  # one strange account must not stop the other
+                return account["address"], f"{account['address']} could not be read ({type(e).__name__})."
+
+        def run():
+            with ThreadPoolExecutor(4) as pool:
+                self.inbox.put(("mail", list(pool.map(one, accounts))))
+        threading.Thread(target=run, daemon=True).start()
+
+    def mail_checked(self, answers, now):
+        self.mail_busy, self.mail_next = False, now + timedelta(minutes=10)
+        fresh, trouble = [], []
+        for address, answer in answers:
+            account = next((a for a in self.data["mail_accounts"] if a["address"] == address), None)
+            if not account:  # removed meanwhile
+                continue
+            if isinstance(answer, str):
+                trouble.append(answer)
+                continue
+            found, box, newest = answer
+            if box == account["box"]:
+                fresh += [m for m in found if m["uid"] > account["newest"] and not m["seen"]]
+                newest = max(newest, account["newest"])
+            account["box"], account["newest"] = box, newest
+            self.mails = {k: m for k, m in self.mails.items() if m["account"] != address or k == self.reading}
+            self.mails.update({m["key"]: m for m in found})
+        self.store()
+        self.mail_text = "  ".join(trouble) or f"Checked at {core.show_time(now.strftime('%H:%M'))}. Click an email to read it and draft a reply."
+        self.refresh_inbox()
+        if fresh:
+            one = fresh[0]
+            title = f"New email from {one['name'][:60]}" if len(fresh) == 1 else f"{len(fresh)} new emails"
+            text = one["subject"][:120] if len(fresh) == 1 else ", ".join(dict.fromkeys(m["name"][:40] for m in fresh[:5]))
+            Popup(self, title, text, [("Read it" if len(fresh) == 1 else "See them", lambda: self.see_mail(one["key"] if len(fresh) == 1 else None)),
+                                      ("Later", None)])
+            self.chime()
+
+    def see_mail(self, key):
+        self.close_mail()
+        self.show("inbox")
+        if key in self.mails:
+            self.read_mail(key)
+
+    def open_mail(self):
+        chosen = self.mail_table.selection()
+        if chosen:
+            self.read_mail(chosen[0])
+
+    def keep_reply(self):
+        """Remember what was typed for this email while the app is open."""
+        if self.reading:
+            self.replies[self.reading] = (self.reply_note.get(), self.reply.get("1.0", "end").strip())
+
+    def read_mail(self, key):
+        self.keep_reply()
+        m, self.reading = self.mails[key], key
+        self.mail_title["text"] = m["subject"]
+        self.mail_from["text"] = (f"From {m['name']} ({m['address']}) to {m['account']}, "
+                                  f"{m['when'].strftime('%b %d')} at {core.show_time(m['when'].strftime('%H:%M'))}"
+                                  + (f". Your reply will go to a different address: {m['reply_to']}" if m["reply_to"].lower() != m["address"].lower() else "")
+                                  + (". Attached: " + ", ".join(m["files"]) + " (open in Gmail)" if m["files"] else ""))
+        self.mail_words.configure(state="normal")
+        self.mail_words.delete("1.0", "end")
+        self.mail_words.insert("1.0", m["text"])
+        self.mail_words.configure(state="disabled")
+        note, reply = self.replies.get(key, ("", ""))
+        self.reply_note.delete(0, "end")
+        self.reply_note.insert(0, note)
+        self.write_reply(reply)
+        self.reply_status["text"] = "" if reply else "Add a note if you like, then press Draft reply. Or type your own reply."
+        self.sign_in_button.pack_forget()
+        self.reply_buttons()
+        self.mail_list.pack_forget()
+        self.mail_view.pack(fill="both", expand=True)
+
+    def close_mail(self):
+        self.keep_reply()
+        self.reading = None
+        self.mail_view.pack_forget()
+        self.mail_list.pack(fill="both", expand=True)
+        self.refresh_inbox()
+
+    def write_reply(self, text):
+        self.reply.delete("1.0", "end")
+        self.reply.insert("1.0", text)
+
+    def reply_buttons(self):
+        busy = self.reading in self.writing
+        self.reply_button["state"] = self.save_reply_button["state"] = "disabled" if busy else "normal"
+
+    def in_background(self, key, what, job):
+        self.writing.add(key)
+        self.reply_buttons()
+
+        def run():
+            try:
+                answer = job()
+            except (mail.Problem, writer.Problem) as e:
+                answer = e
+            except Exception as e:  # never leave the buttons stuck
+                answer = mail.Problem(f"That did not work ({type(e).__name__}).")
+            self.inbox.put(("reply", (key, what, answer)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def draft_reply(self):
+        key = self.reading
+        if not key or key in self.writing:
+            return
+        if self.reply.get("1.0", "end").strip() and not messagebox.askyesno(
+                "Write a new reply", "Replace the reply in the box with a new one?", parent=self):
+            return
+        m, note, facts = self.mails[key], self.reply_note.get(), self.data["business_facts"]
+        self.reply_status["text"] = "Claude is writing..."
+        self.sign_in_button.pack_forget()
+        self.in_background(key, "draft", lambda: writer.write(m, note, facts))
+
+    def save_reply(self):
+        key, text = self.reading, self.reply.get("1.0", "end").strip()
+        if not key or key in self.writing:
+            return
+        if not text:
+            self.reply_status["text"] = "There is no reply to save yet."
+            return
+        m = self.mails[key]
+        account = next((dict(a) for a in self.data["mail_accounts"] if a["address"] == m["account"]), None)
+        if account:
+            self.reply_status["text"] = "Saving..."
+            self.in_background(key, "save", lambda: mail.save_draft(account, m, text))
+
+    def reply_ready(self, key, what, answer):
+        self.writing.discard(key)
+        note = self.replies.get(key, ("", ""))[0]
+        if what == "draft" and isinstance(answer, str) and key != self.reading:
+            self.replies[key] = (note, answer)  # another email is open, so keep it for later
+        if key != self.reading:
+            if isinstance(answer, Exception):  # say so on the list, as that email is no longer open
+                self.mail_text = f"{'Saving' if what == 'save' else 'Writing'} a reply did not work: {answer}"
+                self.refresh_inbox()
+            return
+        self.reply_buttons()
+        if isinstance(answer, Exception):
+            self.reply_status["text"] = str(answer)
+            if isinstance(answer, writer.SignedOut):
+                self.sign_in_button.pack(side="left", padx=(0, 8), before=self.reply_status)
+        elif what == "draft":
+            self.write_reply(answer)
+            self.reply_status["text"] = "Check it, fill in any [gaps], then press Save to Drafts."
+        else:
+            self.reply_status["text"] = f"Saved in the Drafts of {self.mails[key]['account']}. Open Gmail to check and send it."
+
+    def copy_reply(self):
+        text = self.reply.get("1.0", "end").strip()
+        if text:
+            self.copy(text)
+        self.reply_status["text"] = "Copied." if text else "There is no reply to copy yet."
+
+    def sign_in(self):
+        try:
+            writer.sign_in()
+            self.reply_status["text"] = "Finish signing in with your browser, then press Draft reply again."
+        except writer.Problem as e:
+            self.reply_status["text"] = str(e)
 
     # ----- searching -----
 
@@ -1653,6 +2028,10 @@ def main():
         return
     if already_running():
         return
+    try:
+        os.makedirs(os.path.dirname(DATA), exist_ok=True)
+    except OSError:
+        pass  # saving will explain the problem
     server = socket.socket()
     try:
         server.bind(("127.0.0.1", PORT))

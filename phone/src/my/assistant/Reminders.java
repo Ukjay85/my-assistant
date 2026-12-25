@@ -12,7 +12,7 @@ import my.assistant.logic.Json;
 
 /** Shows reminders, and sets one alarm for the next one. Also runs after a restart, an update, or a clock change. */
 public final class Reminders extends BroadcastReceiver {
-    static final String TASKS = "tasks", FINDS = "finds";
+    static final String TASKS = "tasks", FINDS = "finds", MAIL = "mail";
     private static final String DONE = "my.assistant.DONE", SNOOZE = "my.assistant.SNOOZE", ALARM = "my.assistant.ALARM";
 
     @Override public void onReceive(Context c, Intent i) {
@@ -23,6 +23,7 @@ public final class Reminders extends BroadcastReceiver {
         if (id != 0) c.getSystemService(NotificationManager.class).cancel(TASKS, id);
         check(c);
         DailyCheck.plan(c);
+        MailCheck.plan(c);
     }
 
     /** Show anything due, then set the next alarm. */
@@ -55,6 +56,7 @@ public final class Reminders extends BroadcastReceiver {
         tasks.enableVibration(true);
         m.createNotificationChannel(tasks);
         m.createNotificationChannel(new NotificationChannel(FINDS, "Daily finds and price drops", NotificationManager.IMPORTANCE_DEFAULT));
+        m.createNotificationChannel(new NotificationChannel(MAIL, "New customer emails", NotificationManager.IMPORTANCE_DEFAULT));
     }
 
     private static PendingIntent open(Context c, String page) {
@@ -85,8 +87,9 @@ public final class Reminders extends BroadcastReceiver {
         for (Object o : alerts) {
             Map<String, Object> a = Json.obj(o);
             String text = Json.str(a, "text");
-            c.getSystemService(NotificationManager.class).notify(FINDS, (Json.str(a, "title") + text).hashCode(),
-                    note(c, FINDS, Json.str(a, "title"), text, Json.str(a, "page")).build());
+            String channel = "inbox".equals(Json.str(a, "page")) ? MAIL : FINDS;
+            c.getSystemService(NotificationManager.class).notify(channel, (Json.str(a, "title") + text).hashCode(),
+                    note(c, channel, Json.str(a, "title"), text, Json.str(a, "page")).build());
         }
     }
 }

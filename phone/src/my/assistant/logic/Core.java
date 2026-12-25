@@ -35,7 +35,7 @@ public final class Core {
         notes.add(map("name", "Custom size or bulk", "text", "Hello,\n\nCould I get {product} in this size: [size]? I would need [how many]. Do you have a lower price for that many?\n\n{link}\n\nThank you!"));
         return map("tasks", new ArrayList<>(), "next_id", 1.0, "items", starters(), "search_time", "09:00", "last_search", "",
                 "finds", new LinkedHashMap<>(), "watches", new ArrayList<>(), "my_sites", new ArrayList<>(), "messages", notes,
-                "serpapi_key", "");
+                "serpapi_key", "", "mail_accounts", new ArrayList<>(), "business_facts", "");
     }
 
     // ---------- reminders ----------

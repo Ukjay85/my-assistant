@@ -169,6 +169,64 @@ function messageSheet(m, text) {
     async () => { await ask("save_message", { old: m ? m.name : null, name: name.value, text: words.value }); picked = name.value.trim().replace(/\s+/g, " "); draft = filled = fill(words.value.trim()); });
 }
 
+// ----- inbox -----
+let mailBusy = false; const replies = {};
+async function checkMail(quiet) {
+  if (mailBusy) return;
+  mailBusy = true; S.mail.checking = true; S.mail.stale = false; S.mail.text = "Checking for email..."; draw();
+  try { await ask("check_mail"); } catch (e) { if (!quiet) toast(e.message); }
+  mailBusy = false; await refresh();
+}
+function inboxPage() {
+  const M = S.mail;
+  if (M.stale && !mailBusy) setTimeout(() => checkMail(true), 0);  // emails are not kept when the app closes
+  return [head("Inbox", "Customer emails. Replies are saved as drafts for you to send."),
+    el("div", { className: "row", style: "margin-bottom:10px" }, btn("Accounts", accountsSheet), btn("My business facts", factsSheet), M.accounts.length > 0 && btn(M.checking ? "Checking..." : "Check now", () => checkMail())),
+    soft(M.text, "status"),
+    M.rows.map(m => el("button", { type: "button", className: "offer" + (m.seen ? "" : " unread"), onclick: () => mailSheet(m.key) },
+      el("span", { className: "top" }, el("span", { className: "who" }, m.name), el("span", { className: "soft" }, m.when)), el("span", { className: "subject" }, m.subject), el("span", { className: "soft" }, "To " + m.account)))];
+}
+async function mailSheet(key) {
+  let m;
+  try { m = await ask("read_mail", { key }); } catch (e) { toast(e.message); return; }
+  const kept = replies[key] || (replies[key] = { note: "", text: "" });
+  const note = el("input", { value: kept.note, placeholder: "Such as: yes, ships Friday, $45", oninput: e => kept.note = e.target.value });
+  const reply = el("textarea", { rows: 9, value: kept.text, placeholder: "The reply goes here. You can also type your own.", oninput: e => kept.text = e.target.value });
+  const status = el("p", { className: "soft status", role: "status" }), say = t => { status.textContent = t || ""; };
+  const put = t => { reply.value = kept.text = t; say("Check it, fill in any [gaps], then tap Save to Drafts."); };
+  const working = async (b, f) => { b.disabled = true; try { await f(); } catch (e) { say(e.message); } b.disabled = false; };
+  const claude = btn("Reply with Claude", () => working(claude, async () => {
+    say("Send the message in Claude, press and hold its reply and choose Copy, then come back here and tap Paste reply.");
+    const t = await ask("claude_mail", { key, note: note.value }); if (t) say(t);
+  }), "main wide");
+  const paste = btn("Paste reply", () => working(paste, async () => {
+    const t = await ask("paste");
+    if (reply.value.trim() && reply.value.trim() !== t) confirmSheet("Replace the reply", "Replace the reply in the box with what you copied?", "Replace", async () => put(t)); else put(t);
+  }));
+  const save = btn("Save to Drafts", () => working(save, async () => { say("Saving..."); say(await ask("save_draft", { key, text: reply.value })); }), "main");
+  sheet(m.subject, [soft(m.from), el("div", { className: "mail" }, m.text), field("Your note for Claude", note, "Optional."), el("div", { style: "margin:12px 0 4px" }, claude),
+    field("Reply", reply), el("div", { className: "row grow", style: "margin-top:8px" }, paste, save), status]);
+}
+function accountsSheet() {
+  const address = el("input", { placeholder: "you@gmail.com", inputMode: "email", autocapitalize: "none", autocomplete: "off" }), secret = el("input", { type: "password", autocomplete: "off", placeholder: "16 letters" }),
+    label = el("input", { placeholder: "Such as Customers", autocapitalize: "none", autocomplete: "off" });
+  const note = soft("The app password is kept locked on this phone. The app can read email and save drafts. It never sends, deletes or marks anything."), list = el("div", { style: "margin-top:12px" });
+  const add = btn("Add account", async () => {
+    add.disabled = true; note.textContent = "Connecting to Gmail...";
+    try { note.textContent = await ask("add_account", { address: address.value, secret: secret.value, label: label.value }); address.value = secret.value = label.value = ""; await refresh(); } catch (e) { note.textContent = e.message; }
+    add.disabled = false; show();
+  }, "main wide");
+  const show = () => list.replaceChildren(...S.mail.accounts.map(a => el("div", { className: "card head" }, el("span", {}, a.address + (a.label ? "  \u00b7  " + a.label : "")), btn("Remove", async () => { await run("remove_account", { address: a.address }); show(); }))));
+  show();
+  sheet("Email accounts", [el("p", {}, "Each Gmail account needs an app password: a separate 16-letter password you make in your Google account. It is not your normal password."),
+    btn("Make an app password", () => act("open", "https://myaccount.google.com/apppasswords")), field("Gmail address", address), field("App password", secret), field("Only show this Gmail label", label, "Optional."),
+    el("div", { style: "margin:14px 0 8px" }, add), note, list]);
+}
+function factsSheet() {
+  const words = el("textarea", { rows: 12, value: S.mail.facts, placeholder: "Your name, prices, shipping times, return policy" });
+  sheet("My business facts", [el("p", {}, "Claude uses these when it writes a reply. Leave out anything a customer should not hear."), words], () => ask("save_facts", { text: words.value }));
+}
+
 // ----- watch a product -----
 let link = "", target = "";
 async function addWatch(url, price) {
@@ -199,7 +257,7 @@ function settingsPage() {
 }
 
 // ----- pages -----
-const PAGES = { tasks: ["Tasks", tasksPage, "M4 4h16v16H4zM8 12l3 3 5-6"], search: ["Search", searchPage, "M10.5 4a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13zM15.5 15.5 20 20"], messages: ["Messages", messagesPage, "M4 5h16v11H11l-5 4v-4H4z"], watch: ["Watch", watchPage, "M2 12c5-8 15-8 20 0-5 8-15 8-20 0zM12 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5z"], settings: ["Settings", settingsPage, "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4"] };
+const PAGES = { tasks: ["Tasks", tasksPage, "M4 4h16v16H4zM8 12l3 3 5-6"], search: ["Search", searchPage, "M10.5 4a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13zM15.5 15.5 20 20"], messages: ["Messages", messagesPage, "M4 5h16v11H11l-5 4v-4H4z"], inbox: ["Inbox", inboxPage, "M3 6h18v12H3zM3 7l9 6 9-6"], watch: ["Watch", watchPage, "M2 12c5-8 15-8 20 0-5 8-15 8-20 0zM12 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5z"], settings: ["Settings", settingsPage, "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4"] };
 let drawn = "";
 function draw() {
   if (!S) return;

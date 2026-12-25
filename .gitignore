@@ -6,3 +6,5 @@ __pycache__/
 phone/build/
 *.apk
 *.idsig
+pc/build/
+*.exe

@@ -80,6 +80,7 @@ public final class Main extends Activity {
         work.execute(() -> {
             Reminders.check(this);
             DailyCheck.plan(this);
+            MailCheck.plan(this);
             runOnUiThread(this::refresh);
         });
     }

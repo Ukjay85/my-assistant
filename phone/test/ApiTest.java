@@ -22,6 +22,9 @@ public class ApiTest {
             public void planAgain() { plans++; }
             public Map<String, Object> status() { return map("notify", true, "battery", true); }
             public String act(String w, String t, String s) { return null; }
+            public String lock(String t) { return "L" + new StringBuilder(t).reverse(); }
+            public String unlock(String t) { return new StringBuilder(t.substring(1)).reverse().toString(); }
+            public String clipboard() { return "Hi Ann,\n\nYes, we ship to Canada. Shipping is [price].\n\nSam"; }
         });
         a.clock = new Clock() {
             public ZoneId getZone() { return ZoneId.of("America/New_York"); }

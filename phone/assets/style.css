@@ -63,3 +63,7 @@ label.check input { width:24px; height:24px; accent-color:var(--accent); flex:no
 #toast { position:fixed; left:16px; right:16px; bottom:80px; z-index:9; padding:14px 16px; border-radius:12px; background:var(--ink); color:#fff; opacity:0; transform:translateY(10px); transition:.2s; pointer-events:none; }
 #toast.on { opacity:1; transform:none; }
 @media (prefers-reduced-motion:reduce) { #toast { transition:none; } }
+.offer.unread .who, .offer.unread .subject { font-weight:700; }
+.offer .subject { display:block; }
+.mail { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin:8px 0; max-height:38vh; overflow-y:auto; }
+.card.head { align-items:center; }

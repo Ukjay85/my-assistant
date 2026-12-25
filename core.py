@@ -46,6 +46,8 @@ DEFAULTS = {
     "my_sites": [],
     "messages": messages.STARTERS,
     "shops_added": 1,
+    "mail_accounts": [],
+    "business_facts": "",
     "serpapi_key": "",
     "sound": True,
     "sound_file": "",
